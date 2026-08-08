@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+#This is a Lapp Builder script which allows you to Archive App as lapp
+set -e
+
+die()
+{
+    echo "LAPP-BUILD: error: $*" >&2
+    exit 1
+}
+
+usage()
+{
+    echo "Usage: lapp-build <application-directory>"
+}
+
+[[ $# -eq 1 ]] || {
+    usage
+    exit 1
+}
+
+SOURCE="$1"
+
+[[ -d "$SOURCE" ]] ||
+    die "Directory does not exist: $SOURCE"
+
+MANIFEST="$SOURCE/manifest"
+
+[[ -f "$MANIFEST" ]] ||
+    die "Missing manifest: $MANIFEST"
+
+get_value()
+{
+    grep "^$1=" "$MANIFEST" |
+        head -n 1 |
+        cut -d '=' -f 2-
+}
+
+NAME="$(get_value name)"
+VERSION="$(get_value version)"
+ARCH="$(get_value architecture)"
+
+[[ -n "$NAME" ]] ||
+    die "Missing name"
+
+[[ -n "$VERSION" ]] ||
+    die "Missing version"
+
+[[ -n "$ARCH" ]] ||
+    die "Missing architecture"
+
+OUTPUT="${NAME}-${VERSION}-${ARCH}.lapp"
+
+echo "==> Building LAPP"
+echo "    Name:         $NAME"
+echo "    Version:      $VERSION"
+echo "    Architecture: $ARCH"
+
+tar -czf "$OUTPUT" \
+    -C "$(dirname "$SOURCE")" \
+    "$(basename "$SOURCE")"
+
+HASH="$(sha256sum "$OUTPUT" | awk '{print $1}')"
+
+echo
+echo "==> Package created:"
+echo "    $OUTPUT"
+echo
+echo "==> SHA-256:"
+echo "    $HASH"
+
+echo "$HASH  $OUTPUT" > "$OUTPUT.sha256"
+
+echo
+echo "==> Checksum:"
+echo "    $OUTPUT.sha256"
