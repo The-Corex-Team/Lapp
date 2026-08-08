@@ -1,0 +1,606 @@
+#!/usr/bin/env bash
+
+set -e
+
+LAPP_VERSION="0.2.0"
+
+LAPP_ROOT="${HOME}/.local/lapp"
+LAPP_BIN="${HOME}/.local/bin"
+LAPP_DB="${LAPP_ROOT}/database"
+LAPP_STAGING="${LAPP_ROOT}/.staging"
+LAPP_BACKUPS="${LAPP_ROOT}/.backups"
+
+mkdir -p "$LAPP_STAGING"
+mkdir -p "$LAPP_BACKUPS"
+mkdir -p "$LAPP_ROOT"
+mkdir -p "$LAPP_BIN"
+mkdir -p "$LAPP_DB"
+
+die()
+{
+    echo "LAPP: error: $*" >&2
+    exit 1
+}
+verify_checksum()
+{
+    local package="$1"
+    local checksum="${package}.sha256"
+
+    if [[ ! -f "$checksum" ]]; then
+        echo "    SHA-256: not provided"
+        return 0
+    fi
+
+    echo "==> Verifying SHA-256..."
+
+    sha256sum -c "$checksum" >/dev/null 2>&1 ||
+        die "SHA-256 verification failed"
+
+    echo "    SHA-256: verified"
+}
+
+validate_archive_types()
+{
+    local package="$1"
+
+    echo "==> Checking archive file types..."
+
+    while IFS= read -r line; do
+
+        case "$line" in
+            *" -> "*)
+                local link_path
+                local link_target
+
+                link_path="${line#* }"
+                link_path="${link_path#* }"
+                link_path="${link_path#* }"
+                link_path="${link_path#* }"
+                link_path="${link_path#* }"
+                link_path="${link_path#* }"
+                link_path="${link_path#* }"
+
+                link_target="${link_path#* -> }"
+                link_path="${link_path%% -> *}"
+
+                # Absolute symlinks can escape the LAPP installation.
+                [[ "$link_target" != /* ]] ||
+                    die "Unsafe absolute symbolic link: $link_path -> $link_target"
+
+                # Resolve the symlink target relative to its directory.
+                local link_dir
+                local resolved
+
+                link_dir="$(dirname "$link_path")"
+                resolved="$link_dir/$link_target"
+
+                # Normalize ./ and ../ components.
+                while [[ "$resolved" == *"/./"* ]]; do
+                    resolved="${resolved//\/.\//\/}"
+                done
+
+                while [[ "$resolved" == */../* || "$resolved" == ../* ]]; do
+                    local before
+                    local after
+
+                    before="${resolved%%/../*}"
+                    after="${resolved#*/../}"
+
+                    if [[ "$before" == "$resolved" ]]; then
+                        die "Unsafe symbolic link traversal: $link_path -> $link_target"
+                    fi
+
+                    if [[ "$before" == */* ]]; then
+                        before="${before%/*}"
+                    else
+                        before=""
+                    fi
+
+                    if [[ -n "$before" ]]; then
+                        resolved="$before/$after"
+                    else
+                        resolved="$after"
+                    fi
+                done
+
+                [[ "$resolved" != ../* && "$resolved" != */../* ]] ||
+                    die "Unsafe symbolic link traversal: $link_path -> $link_target"
+
+                echo "    Symlink: $link_path -> $link_target"
+                ;;
+        esac
+
+    done < <(tar -tvzf "$package")
+
+    echo "    Archive file types: OK"
+}
+
+get_manifest_value()
+{
+    local manifest="$1"
+    local key="$2"
+
+    grep "^${key}=" "$manifest" | head -n 1 | cut -d '=' -f 2-
+}
+
+host_architecture()
+{
+    case "$(uname -m)" in
+        x86_64)
+            echo "x86_64"
+            ;;
+        aarch64|arm64)
+            echo "aarch64"
+            ;;
+        armv7l)
+            echo "armv7"
+            ;;
+        *)
+            echo "$(uname -m)"
+            ;;
+    esac
+}
+
+usage()
+{
+    echo "LAPP - Linux Application Package"
+    echo
+    echo "Usage:"
+    echo "  lapp install <package.lapp>"
+    echo "  lapp remove <name>"
+    echo "  lapp list"
+    echo "  lapp info <package.lapp>"
+    echo "  lapp version"
+}
+
+cmd_update()
+{
+    local package="$1"
+
+    [[ -n "$package" ]] ||
+        die "No package specified"
+
+    validate_package "$package"
+
+    local temp
+    temp="$(mktemp -d)"
+
+    echo
+    echo "==> Preparing update..."
+
+    tar -xzf "$package" -C "$temp"
+
+    local root
+    root="$(find "$temp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+
+    [[ -n "$root" ]] ||
+        die "Could not locate package root"
+
+    local manifest="$root/manifest"
+
+    [[ -f "$manifest" ]] ||
+        die "Package manifest missing"
+
+    local name
+    local version
+    local architecture
+    local entrypoint
+
+    name="$(get_manifest_value "$manifest" name)"
+    version="$(get_manifest_value "$manifest" version)"
+    architecture="$(get_manifest_value "$manifest" architecture)"
+    entrypoint="$(get_manifest_value "$manifest" entrypoint)"
+
+    local destination="$LAPP_ROOT/$name"
+    local record="$LAPP_DB/$name"
+
+    [[ -d "$destination" ]] ||
+        die "$name is not installed"
+
+    [[ -f "$record" ]] ||
+        die "Package database record missing"
+
+    local old_version
+    old_version="$(get_manifest_value "$record" version)"
+
+    echo "    Package:       $name"
+    echo "    Current:       $old_version"
+    echo "    New:           $version"
+
+    if [[ "$old_version" == "$version" ]]; then
+        die "Package is already at version $version"
+    fi
+
+    local staging="$LAPP_STAGING/$name"
+
+    rm -rf -- "$staging"
+    mkdir -p "$staging"
+
+    echo
+    echo "==> Installing into staging area..."
+
+    cp -a "$root/." "$staging/"
+
+    [[ -f "$staging/$entrypoint" ]] ||
+        die "New package has no valid entrypoint"
+
+    chmod +x "$staging/$entrypoint"
+
+    echo "==> Staged package verified."
+
+    local backup="$LAPP_BACKUPS/${name}-${old_version}"
+
+    rm -rf -- "$backup"
+
+    echo
+    echo "==> Creating backup..."
+
+    mv "$destination" "$backup"
+
+    echo "==> Activating new version..."
+
+    if mv "$staging" "$destination"; then
+
+        rm -f "$LAPP_DB/$name"
+
+        {
+            echo "name=$name"
+            echo "version=$version"
+            echo "architecture=$architecture"
+            echo "entrypoint=$entrypoint"
+            echo "path=$destination"
+            echo
+            echo "[files]"
+
+            (
+                cd "$destination"
+                find . -type f -printf '%P\n' | sort
+            )
+
+        } > "$LAPP_DB/$name"
+
+        echo
+        echo "==> Update successful."
+        echo
+        echo "    $old_version -> $version"
+
+        rm -rf -- "$backup"
+
+    else
+
+        echo
+        echo "==> Update failed."
+        echo "==> Restoring previous version..."
+
+        rm -rf -- "$destination"
+
+        mv "$backup" "$destination"
+
+        die "Update failed; previous version restored"
+
+    fi
+
+    rm -rf -- "$temp"
+}
+
+cmd_version()
+{
+    echo "LAPP $LAPP_VERSION"
+}
+
+validate_package()
+{
+    local package="$1"
+
+    [[ -f "$package" ]] ||
+        die "Package does not exist: $package"
+
+    echo "==> Validating package..."
+
+    tar -tzf "$package" >/dev/null 2>&1 ||
+        die "Invalid LAPP archive"
+        #Validating Archive and Checksum
+        secure_validate_archive "$package"
+        validate_archive_types "$package"
+        verify_checksum "$package"
+    local manifest
+
+    manifest="$(mktemp)"
+
+    tar -xOzf "$package" \
+        --wildcards '*/manifest' \
+        > "$manifest" 2>/dev/null ||
+        {
+            rm -f "$manifest"
+            die "Package does not contain a manifest"
+        }
+
+    local format
+    local name
+    local version
+    local architecture
+    local entrypoint
+
+    format="$(get_manifest_value "$manifest" format)"
+    name="$(get_manifest_value "$manifest" name)"
+    version="$(get_manifest_value "$manifest" version)"
+    architecture="$(get_manifest_value "$manifest" architecture)"
+    entrypoint="$(get_manifest_value "$manifest" entrypoint)"
+
+    rm -f "$manifest"
+
+    [[ "$format" == "1" ]] ||
+        die "Unsupported LAPP format: $format"
+
+    [[ -n "$name" ]] ||
+        die "Manifest is missing: name"
+
+    [[ -n "$version" ]] ||
+        die "Manifest is missing: version"
+
+    [[ -n "$architecture" ]] ||
+        die "Manifest is missing: architecture"
+
+    [[ -n "$entrypoint" ]] ||
+        die "Manifest is missing: entrypoint"
+
+    local host
+
+    host="$(host_architecture)"
+
+    echo "    Name:         $name"
+    echo "    Version:      $version"
+    echo "    Architecture: $architecture"
+    echo "    Host:         $host"
+    echo "    Entrypoint:   $entrypoint"
+
+    [[ "$architecture" == "$host" ]] ||
+        die "Architecture mismatch: package=$architecture host=$host"
+
+    echo "==> Package validation successful."
+}
+secure_validate_archive()
+{
+    local package="$1"
+
+    echo "==> Checking archive security..."
+
+    local entries
+    entries="$(tar -tzf "$package")" ||
+        die "Unable to read LAPP archive"
+
+    while IFS= read -r entry; do
+
+        # Remove trailing slash from directories
+        entry="${entry%/}"
+
+        # Empty entry
+        [[ -z "$entry" ]] && continue
+
+        # Absolute paths
+        [[ "$entry" != /* ]] ||
+            die "Unsafe absolute path in archive: $entry"
+
+        # Parent traversal
+        case "$entry" in
+            ../*|*/../*|*/..|..)
+                die "Unsafe path traversal in archive: $entry"
+                ;;
+        esac
+
+        # Backslash paths can become dangerous on some platforms/tools
+        case "$entry" in
+            *\\*)
+                die "Unsafe backslash in archive path: $entry"
+                ;;
+        esac
+
+    done <<< "$entries"
+
+    echo "    Archive paths: OK"
+}
+cmd_info()
+{
+    local package="$1"
+
+    [[ -f "$package" ]] ||
+        die "Package does not exist: $package"
+
+    validate_package "$package"
+}
+
+cmd_install()
+{
+    local package="$1"
+
+    [[ -n "$package" ]] ||
+        die "No package specified"
+
+    validate_package "$package"
+
+    local temp
+    temp="$(mktemp -d)"
+
+    trap 'rm -rf "$temp"' RETURN
+
+    echo
+    echo "==> Extracting package..."
+
+    tar -xzf "$package" -C "$temp"
+
+    local root
+    root="$(find "$temp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+
+    [[ -n "$root" ]] ||
+        die "Could not locate package root"
+
+    local manifest="$root/manifest"
+
+    [[ -f "$manifest" ]] ||
+        die "Package manifest missing"
+
+    local name
+    local version
+    local architecture
+    local entrypoint
+
+    name="$(get_manifest_value "$manifest" name)"
+    version="$(get_manifest_value "$manifest" version)"
+    architecture="$(get_manifest_value "$manifest" architecture)"
+    entrypoint="$(get_manifest_value "$manifest" entrypoint)"
+
+    local destination="$LAPP_ROOT/$name"
+
+    if [[ -e "$destination" ]]; then
+        die "$name is already installed"
+    fi
+
+    echo "==> Installing:"
+    echo "    $destination"
+
+    mkdir -p "$destination"
+
+    cp -a "$root/." "$destination/"
+
+    [[ -f "$destination/$entrypoint" ]] ||
+        die "Entrypoint does not exist: $entrypoint"
+
+    chmod +x "$destination/$entrypoint"
+
+    local record="$LAPP_DB/$name"
+
+    {
+        echo "name=$name"
+        echo "version=$version"
+        echo "architecture=$architecture"
+        echo "entrypoint=$entrypoint"
+        echo "path=$destination"
+        echo
+        echo "[files]"
+
+        (
+            cd "$destination"
+            find . -type f -printf '%P\n' | sort
+        )
+
+    } > "$record"
+
+    local launcher="$LAPP_BIN/$name"
+
+    cat > "$launcher" <<EOF
+#!/usr/bin/env bash
+exec "$destination/$entrypoint" "\$@"
+EOF
+
+    chmod +x "$launcher"
+
+    echo
+    echo "==> Installation successful."
+    echo
+    echo "Files installed:"
+    (
+        cd "$destination"
+        find . -type f -printf '    %P\n' | sort
+    )
+
+    echo
+    echo "Run:"
+    echo "    $name"
+}
+
+cmd_remove()
+{
+    local name="$1"
+
+    [[ -n "$name" ]] ||
+        die "No application specified"
+
+    local record="$LAPP_DB/$name"
+
+    [[ -f "$record" ]] ||
+        die "Application is not installed: $name"
+
+    local path
+
+    path="$(get_manifest_value "$record" path)"
+
+    [[ -n "$path" ]] ||
+        die "Package database is corrupted"
+
+    [[ "$path" == "$LAPP_ROOT/"* ]] ||
+        die "Refusing to remove path outside LAPP directory"
+
+    echo "==> Removing $name..."
+
+    if [[ -d "$path" ]]; then
+        rm -rf -- "$path"
+    fi
+
+    rm -f -- "$LAPP_BIN/$name"
+    rm -f -- "$record"
+
+    echo "==> Removed $name."
+}
+
+
+cmd_list()
+{
+    echo "Installed LAPP applications:"
+    echo
+
+    local found=0
+
+    for record in "$LAPP_DB"/*; do
+        [[ -f "$record" ]] || continue
+
+        found=1
+
+        local name
+        local version
+        local architecture
+
+        name="$(get_manifest_value "$record" name)"
+        version="$(get_manifest_value "$record" version)"
+        architecture="$(get_manifest_value "$record" architecture)"
+
+        printf "  %-25s %-10s %s\n" \
+            "$name" \
+            "$version" \
+            "$architecture"
+    done
+
+    [[ "$found" == 1 ]] ||
+        echo "  No applications installed."
+}
+
+case "${1:-}" in
+
+    install)
+        cmd_install "$2"
+        ;;
+
+    update)
+        cmd_update "$2"
+        ;;
+
+    remove)
+        cmd_remove "$2"
+        ;;
+
+    list)
+        cmd_list
+        ;;
+
+    info)
+        cmd_info "$2"
+        ;;
+
+    version)
+        cmd_version
+        ;;
+
+    *)
+        usage
+        exit 1
+        ;;
+
